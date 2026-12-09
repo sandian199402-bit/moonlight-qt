@@ -37,6 +37,16 @@ bool nativeCursorSubstitutionEnabled()
     return enabled;
 }
 
+// Automatically engage relative mouse mode in MM_ABSOLUTE_LOCAL whenever the host
+// hides the cursor (e.g. 3D game RMB camera drag or action mode). Set
+// MOONLIGHT_AUTO_RELATIVE_ON_HIDE=0 to revert to strict absolute mode at runtime.
+bool autoRelativeOnHiddenCursorEnabled()
+{
+    static const bool enabled =
+        qEnvironmentVariable("MOONLIGHT_AUTO_RELATIVE_ON_HIDE") != QStringLiteral("0");
+    return enabled;
+}
+
 bool isStreamWindowFullscreen(SDL_Window* window)
 {
     if (Session* session = Session::get()) {
@@ -109,7 +119,11 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
                             : LI_CURSOR_MODE_VIDEO),
       m_RemoteCursorVisible(true), m_RemoteCursor(nullptr),
       m_LastCursorClass(NativeCursorShape::Unknown), m_HasLastCursorShape(false),
-      m_RemoteCursorScale(1.0), m_RemoteCursorHideTimer(0), m_LongPressTimer(0),
+      m_RemoteCursorScale(1.0), m_RemoteCursorHideTimer(0),
+      m_AutoRelativeActive(false), m_AutoRelativeEnteredWithButton(false),
+      m_HasAutoRelativeAnchor(false), m_AutoRelativeAnchorX(0), m_AutoRelativeAnchorY(0),
+      m_HasLastButtonPressPos(false), m_LastButtonPressX(0), m_LastButtonPressY(0),
+      m_LongPressTimer(0),
       m_StreamWidth(streamWidth), m_StreamHeight(streamHeight),
       m_AbsoluteTouchMode(prefs.absoluteTouchMode), m_DisabledTouchFeedback(false),
 #ifdef HAVE_WINDOWS_PEN_INPUT
@@ -341,6 +355,7 @@ SdlInputHandler::~SdlInputHandler()
 #ifdef HAVE_WINDOWS_RAW_TOUCHPAD
     m_WindowsTouchpadInput.reset();
 #endif
+    exitAutoRelativeMouseMode(false);
     cancelNativeTouchpadContacts();
     resetRemoteCursor();
     stopAllRumble();
@@ -480,8 +495,84 @@ int SdlInputHandler::getCapturedCursorVisibilityState() const
                : SDL_DISABLE;
 }
 
+void SdlInputHandler::exitAutoRelativeMouseMode(bool restoreAnchor)
+{
+    if (!m_AutoRelativeActive) {
+        return;
+    }
+
+    m_AutoRelativeActive = false;
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+
+    if (restoreAnchor && m_HasAutoRelativeAnchor && m_Window != nullptr &&
+        (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) != 0) {
+        SDL_WarpMouseInWindow(m_Window, m_AutoRelativeAnchorX, m_AutoRelativeAnchorY);
+    }
+
+    m_HasAutoRelativeAnchor = false;
+    m_AutoRelativeEnteredWithButton = false;
+    updatePointerRegionLock();
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Auto-relative mouse mode disengaged (restoreAnchor=%d)",
+                restoreAnchor ? 1 : 0);
+}
+
+void SdlInputHandler::updateAutoRelativeMouseMode()
+{
+    const bool hostSupportsCursor = (LiGetHostFeatureFlags() & LI_FF_CURSOR_SHAPE) != 0;
+    const bool windowFocused = m_Window != nullptr &&
+        (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    bool wantAutoRelative = autoRelativeOnHiddenCursorEnabled() &&
+        m_MouseMode == StreamingPreferences::MM_ABSOLUTE_LOCAL &&
+        getLocalCursorMode() == LI_CURSOR_MODE_LOCAL &&
+        hostSupportsCursor &&
+        isCaptureActive() &&
+        windowFocused &&
+        !m_RemoteCursorVisible;
+
+    int curX = 0, curY = 0;
+    const Uint32 buttons = SDL_GetMouseState(&curX, &curY);
+    if (wantAutoRelative && !m_AutoRelativeActive) {
+        if (!m_MouseWasInVideoRegion && !isMouseInVideoRegion(curX, curY, getVideoRegion())) {
+            wantAutoRelative = false;
+        }
+    }
+
+    if (wantAutoRelative == m_AutoRelativeActive) {
+        return;
+    }
+
+    if (wantAutoRelative) {
+        const bool buttonHeld = (buttons & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) != 0;
+        m_AutoRelativeEnteredWithButton = buttonHeld;
+        if (buttonHeld && m_HasLastButtonPressPos) {
+            m_AutoRelativeAnchorX = m_LastButtonPressX;
+            m_AutoRelativeAnchorY = m_LastButtonPressY;
+        } else {
+            m_AutoRelativeAnchorX = curX;
+            m_AutoRelativeAnchorY = curY;
+        }
+        m_HasAutoRelativeAnchor = true;
+        if (SDL_SetRelativeMouseMode(SDL_TRUE) == 0) {
+            m_AutoRelativeActive = true;
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Auto-relative mouse mode engaged (buttonHeld=%d, anchor=%d,%d)",
+                        buttonHeld ? 1 : 0, m_AutoRelativeAnchorX, m_AutoRelativeAnchorY);
+        } else {
+            m_HasAutoRelativeAnchor = false;
+            m_AutoRelativeEnteredWithButton = false;
+        }
+    } else {
+        exitAutoRelativeMouseMode(true);
+    }
+}
+
 void SdlInputHandler::applyCapturedCursorState()
 {
+    updateAutoRelativeMouseMode();
+    if (m_AutoRelativeActive) {
+        return;
+    }
     if (getLocalCursorMode() == LI_CURSOR_MODE_LOCAL &&
         m_RemoteCursor != nullptr) {
         SDL_SetCursor(m_RemoteCursor);
@@ -524,7 +615,12 @@ void SdlInputHandler::updateRemoteCursorVisibility(bool visible)
         return;
     }
 
-    m_RemoteCursorHideTimer = SDL_AddTimer(REMOTE_CURSOR_HIDE_DEBOUNCE_MS,
+    const bool buttonHeld = (SDL_GetMouseState(nullptr, nullptr) &
+                             (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) != 0;
+    const Uint32 hideDebounceMs = buttonHeld
+        ? REMOTE_CURSOR_HIDE_DEBOUNCE_BUTTON_MS
+        : REMOTE_CURSOR_HIDE_DEBOUNCE_MS;
+    m_RemoteCursorHideTimer = SDL_AddTimer(hideDebounceMs,
                                            remoteCursorHideTimerCallback,
                                            this);
     if (m_RemoteCursorHideTimer == 0) {
@@ -655,6 +751,7 @@ int SdlInputHandler::synchronizeLocalCursorMode()
     }
 
     if (cursorMode == LI_CURSOR_MODE_VIDEO) {
+        exitAutoRelativeMouseMode(false);
         resetRemoteCursor();
     }
     else {
@@ -829,6 +926,7 @@ void SdlInputHandler::notifyFocusLost()
     // This lets user to interact with our window's title bar and with the buttons in it.
     // Doing this while the window is full-screen breaks the transition out of FS
     // (desktop and exclusive), so we must check for that before releasing mouse capture.
+    exitAutoRelativeMouseMode(false);
     if (!isStreamWindowFullscreen(m_Window) && !isAbsoluteMouseMode()) {
         setCaptureActive(false);
     }
@@ -847,6 +945,9 @@ void SdlInputHandler::notifyFocusGained()
         ImmAssociateContext(info.info.win.window, NULL);
     }
 #endif
+    if (isCaptureActive()) {
+        applyCapturedCursorState();
+    }
 }
 
 bool SdlInputHandler::isCaptureActive()
@@ -944,6 +1045,8 @@ void SdlInputHandler::setCaptureActive(bool active)
         }
     }
     else {
+        exitAutoRelativeMouseMode(false);
+        m_HasLastButtonPressPos = false;
         // A capture transition can happen without a window focus event (for
         // example, when the user explicitly releases input). Ensure Sunshine
         // never retains contacts from the previous capture state.
