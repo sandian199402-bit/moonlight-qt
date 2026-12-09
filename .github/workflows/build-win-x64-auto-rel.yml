@@ -56,9 +56,9 @@ jobs:
           set "PATH=%QT_ROOT_DIR%\bin;%GITHUB_WORKSPACE%\scripts;%PATH%"
           call scripts\build-arch.bat Release x64
 
-      - name: Upload Portable Zip (Windows x64)
+      - name: Upload Portable Binaries (Windows x64)
         uses: actions/upload-artifact@v6
         with:
           name: Moonlight-VPlus-Windows-x64-auto-rel
-          path: build/installer-release/Moonlight-VPlus-Portable-x64-*.zip
+          path: build/deploy-x64-release/*
           if-no-files-found: error
