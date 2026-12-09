@@ -24,7 +24,7 @@ void SdlInputHandler::notifyMouseLeave()
         //
         // On macOS and X11, capturing the mouse allows us to receive mouse motion outside the
         // window (button up already worked without capture).
-        if (isAbsoluteMouseMode() && isCaptureActive()) {
+        if (isEffectiveAbsoluteMouseMode() && isCaptureActive()) {
             // NB: Not using SDL_GetGlobalMouseState() because we want our state not the system's
             Uint32 mouseState = SDL_GetMouseState(nullptr, nullptr);
             for (Uint32 button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; button++) {
@@ -72,7 +72,7 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
 
         // Not capturing
         return;
-    } else if (isAbsoluteMouseMode() &&
+    } else if (isEffectiveAbsoluteMouseMode() &&
                !isMouseInVideoRegion(event->x, event->y, getVideoRegion()) &&
                event->state == SDL_PRESSED) {
         // Ignore button presses outside the video region, but allow button releases
@@ -108,6 +108,18 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
             button = BUTTON_LEFT;
         else if (button == BUTTON_LEFT)
             button = BUTTON_RIGHT;
+    }
+
+    if (isEffectiveAbsoluteMouseMode() && event->state == SDL_PRESSED &&
+        (event->button == SDL_BUTTON_LEFT || event->button == SDL_BUTTON_RIGHT ||
+         event->button == SDL_BUTTON_MIDDLE)) {
+        m_LastButtonPressX = event->x;
+        m_LastButtonPressY = event->y;
+        m_HasLastButtonPressPos = true;
+    } else if (event->state == SDL_RELEASED &&
+               (SDL_GetMouseState(nullptr, nullptr) &
+                (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) == 0) {
+        m_HasLastButtonPressPos = false;
     }
 
     LiSendMouseButtonEvent(event->state == SDL_PRESSED ?
@@ -158,7 +170,7 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
     // We should not reference the original event anymore
     event = nullptr;
 
-    if (isAbsoluteMouseMode()) {
+    if (isEffectiveAbsoluteMouseMode()) {
         const SDL_Rect region = getVideoRegion();
         const bool mouseInVideoRegion = isMouseInVideoRegion(x, y, region);
 
@@ -198,6 +210,11 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 
         m_MouseWasInVideoRegion = mouseInVideoRegion;
     } else {
+        if (m_AutoRelativeActive && !m_AutoRelativeEnteredWithButton && m_HasAutoRelativeAnchor) {
+            const SDL_Rect region = getVideoRegion();
+            m_AutoRelativeAnchorX = qBound(region.x, m_AutoRelativeAnchorX + xrel, region.x + region.w);
+            m_AutoRelativeAnchorY = qBound(region.y, m_AutoRelativeAnchorY + yrel, region.y + region.h);
+        }
         LiSendMouseMoveEvent(xrel, yrel);
     }
 }
@@ -233,7 +250,7 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
     }
 #endif
 
-    if (isAbsoluteMouseMode()) {
+    if (isEffectiveAbsoluteMouseMode()) {
         int mouseX, mouseY;
         SDL_GetMouseState(&mouseX, &mouseY);
         if (!isMouseInVideoRegion(mouseX, mouseY, getVideoRegion())) {
