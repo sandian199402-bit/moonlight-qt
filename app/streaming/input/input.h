@@ -120,6 +120,9 @@ struct DualSenseOutputReport{
 // 要等它稳定这么久才生效，显示立即生效 —— 真正的隐藏（游戏自己藏光标）会一直保持，
 // 只是晚这么点生效，看不出来；而成对的抖动会被整段吞掉。
 #define REMOTE_CURSOR_HIDE_DEBOUNCE_MS 150
+// Shorter hide debounce while a mouse button is held (e.g. MMORPG RMB camera orbit)
+// while still filtering single-frame (16ms) DXGI visibility flickers.
+#define REMOTE_CURSOR_HIDE_DEBOUNCE_BUTTON_MS 40
 
 #ifdef HAVE_MACOS_NATIVE_TOUCHPAD
 // macOS reports trackpad contacts and promoted mouse clicks through separate
@@ -312,6 +315,12 @@ private:
     {
         return StreamingPreferences::isAbsoluteMouseMode(m_MouseMode);
     }
+    bool isEffectiveAbsoluteMouseMode() const
+    {
+        return isAbsoluteMouseMode() && !m_AutoRelativeActive;
+    }
+    void updateAutoRelativeMouseMode();
+    void exitAutoRelativeMouseMode(bool restoreAnchor);
     void getWindowCoordinateSize(int* width, int* height) const;
     SDL_Rect getVideoRegion() const;
     SDL_Rect getVideoRegion(int windowWidth, int windowHeight) const;
@@ -492,6 +501,15 @@ private:
     qreal m_RemoteCursorScale;
     // 隐藏的去抖定时器。见 updateRemoteCursorVisibility()。
     SDL_TimerID m_RemoteCursorHideTimer;
+    // Auto-switch to SDL relative mode while host hides the cursor in MM_ABSOLUTE_LOCAL.
+    bool m_AutoRelativeActive;
+    bool m_AutoRelativeEnteredWithButton;
+    bool m_HasAutoRelativeAnchor;
+    int m_AutoRelativeAnchorX;
+    int m_AutoRelativeAnchorY;
+    bool m_HasLastButtonPressPos;
+    int m_LastButtonPressX;
+    int m_LastButtonPressY;
 
     struct {
         KeyCombo keyCombo;
