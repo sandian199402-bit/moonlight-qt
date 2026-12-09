@@ -1,0 +1,64 @@
+---
+name: Build Windows x64 (Auto Relative Cursor)
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_version:
+        description: Version override
+        required: false
+        default: '6.5.11.1'
+        type: string
+  push:
+    branches:
+      - 'auto-relative-cursor'
+
+jobs:
+  build-win-x64:
+    env:
+      CI_VERSION: ${{ github.event.inputs.ci_version || '6.5.11.1' }}
+      QT_VERSION: '6.12.0'
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+          fetch-depth: 0
+
+      - name: Download dependencies (Windows x64)
+        run: powershell -ExecutionPolicy Bypass ./setup-deps.ps1 -Architecture x64
+
+      - name: Verify PyroWave runtime (Windows x64)
+        shell: pwsh
+        run: |
+          if (!(Test-Path "libs/windows/include/x64/pyrowave/pyrowave.h")) { throw "Missing PyroWave header for x64" }
+          if (!(Test-Path "libs/windows/lib/x64/pyrowave-shared.lib")) { throw "Missing PyroWave import library for x64" }
+          if (!(Test-Path "libs/windows/lib/x64/libpyrowave-shared-101.dll")) { throw "Missing PyroWave ABI 101 runtime DLL for x64" }
+
+      - name: Install Qt (x64)
+        uses: jdpurcell/install-qt-action@v5
+        with:
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          version: ${{ env.QT_VERSION }}
+          modules: 'qtmultimedia qtimageformats'
+          use-naqt: true
+          cache: true
+
+      - name: Build x64 portable binaries
+        shell: cmd
+        run: |
+          set "PATH=%QT_ROOT_DIR%\bin;%GITHUB_WORKSPACE%\scripts;%PATH%"
+          call scripts\build-arch.bat Release x64
+
+      - name: Upload Portable Zip (Windows x64)
+        uses: actions/upload-artifact@v6
+        with:
+          name: Moonlight-VPlus-Windows-x64-auto-rel
+          path: build/installer-release/Moonlight-VPlus-Portable-x64-*.zip
+          if-no-files-found: error
