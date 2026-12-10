@@ -123,6 +123,8 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_AutoRelativeActive(false), m_AutoRelativeEnteredWithButton(false),
       m_HasAutoRelativeAnchor(false), m_AutoRelativeAnchorX(0), m_AutoRelativeAnchorY(0),
       m_HasLastButtonPressPos(false), m_LastButtonPressX(0), m_LastButtonPressY(0),
+      m_PreRelativeDeadline(0), m_AutoRelativeEngageTicks(0),
+      m_AutoRelativeCheckFirstDelta(false),
       m_LongPressTimer(0),
       m_StreamWidth(streamWidth), m_StreamHeight(streamHeight),
       m_AbsoluteTouchMode(prefs.absoluteTouchMode), m_DisabledTouchFeedback(false),
@@ -495,8 +497,44 @@ int SdlInputHandler::getCapturedCursorVisibilityState() const
                : SDL_DISABLE;
 }
 
+Uint32 SdlInputHandler::getAutoRelativePreWindowMs()
+{
+    static const Uint32 ms = []() -> Uint32 {
+        const QString raw = qEnvironmentVariable("MOONLIGHT_AUTO_RELATIVE_PRE_MS");
+        if (raw.isEmpty()) {
+            return AUTO_RELATIVE_RMB_PRE_WINDOW_MS;
+        }
+        bool ok = false;
+        const int parsed = raw.toInt(&ok);
+        if (!ok || parsed < 0) {
+            return AUTO_RELATIVE_RMB_PRE_WINDOW_MS;
+        }
+        return static_cast<Uint32>(qMin(parsed, 250));
+    }();
+    return ms;
+}
+
+bool SdlInputHandler::isPreRelativeButtonWindowActive() const
+{
+    if (m_PreRelativeDeadline == 0 || m_AutoRelativeActive) {
+        return false;
+    }
+    if (!autoRelativeOnHiddenCursorEnabled() ||
+        m_MouseMode != StreamingPreferences::MM_ABSOLUTE_LOCAL ||
+        getLocalCursorMode() != LI_CURSOR_MODE_LOCAL ||
+        (LiGetHostFeatureFlags() & LI_FF_CURSOR_SHAPE) == 0) {
+        return false;
+    }
+    if ((SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_RMASK) == 0) {
+        return false;
+    }
+    return static_cast<Sint32>(m_PreRelativeDeadline - SDL_GetTicks()) > 0;
+}
+
 void SdlInputHandler::exitAutoRelativeMouseMode(bool restoreAnchor)
 {
+    m_PreRelativeDeadline = 0;
+    m_AutoRelativeCheckFirstDelta = false;
     if (!m_AutoRelativeActive) {
         return;
     }
@@ -555,9 +593,19 @@ void SdlInputHandler::updateAutoRelativeMouseMode()
         m_HasAutoRelativeAnchor = true;
         if (SDL_SetRelativeMouseMode(SDL_TRUE) == 0) {
             m_AutoRelativeActive = true;
+            m_PreRelativeDeadline = 0;
+            // Drain queued/synthetic motion from SDL cursor recentering on relative transition.
+            SDL_GetRelativeMouseState(nullptr, nullptr);
+            SDL_Event discarded;
+            int flushed = 0;
+            while (SDL_PeepEvents(&discarded, 1, SDL_GETEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION) > 0) {
+                flushed++;
+            }
+            m_AutoRelativeEngageTicks = SDL_GetTicks();
+            m_AutoRelativeCheckFirstDelta = true;
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "Auto-relative mouse mode engaged (buttonHeld=%d, anchor=%d,%d)",
-                        buttonHeld ? 1 : 0, m_AutoRelativeAnchorX, m_AutoRelativeAnchorY);
+                        "Auto-relative mouse mode engaged (buttonHeld=%d, anchor=%d,%d, flushed=%d)",
+                        buttonHeld ? 1 : 0, m_AutoRelativeAnchorX, m_AutoRelativeAnchorY, flushed);
         } else {
             m_HasAutoRelativeAnchor = false;
             m_AutoRelativeEnteredWithButton = false;
@@ -617,10 +665,16 @@ void SdlInputHandler::updateRemoteCursorVisibility(bool visible)
 
     const bool buttonHeld = (SDL_GetMouseState(nullptr, nullptr) &
                              (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) != 0;
-    const Uint32 hideDebounceMs = buttonHeld
-        ? REMOTE_CURSOR_HIDE_DEBOUNCE_BUTTON_MS
-        : REMOTE_CURSOR_HIDE_DEBOUNCE_MS;
-    m_RemoteCursorHideTimer = SDL_AddTimer(hideDebounceMs,
+    if (buttonHeld && autoRelativeOnHiddenCursorEnabled() &&
+        m_MouseMode == StreamingPreferences::MM_ABSOLUTE_LOCAL &&
+        getLocalCursorMode() == LI_CURSOR_MODE_LOCAL) {
+        // Immediate 0ms hide while a mouse button is held (e.g. 3D game RMB camera drag)
+        // so we switch to relative mode on the exact packet without sending absolute
+        // coordinates against the game's recentering anchor.
+        m_RemoteCursorVisible = false;
+        return;
+    }
+    m_RemoteCursorHideTimer = SDL_AddTimer(REMOTE_CURSOR_HIDE_DEBOUNCE_MS,
                                            remoteCursorHideTimerCallback,
                                            this);
     if (m_RemoteCursorHideTimer == 0) {
