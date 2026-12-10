@@ -514,6 +514,7 @@ private:
     int m_LastButtonPressY;
     Uint32 m_PreRelativeDeadline;
     Uint32 m_AutoRelativeEngageTicks;
+    Uint32 m_AutoRelativeButtonReleaseTicks;
     bool m_AutoRelativeCheckFirstDelta;
 
     struct {
