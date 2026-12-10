@@ -124,6 +124,7 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_HasAutoRelativeAnchor(false), m_AutoRelativeAnchorX(0), m_AutoRelativeAnchorY(0),
       m_HasLastButtonPressPos(false), m_LastButtonPressX(0), m_LastButtonPressY(0),
       m_PreRelativeDeadline(0), m_AutoRelativeEngageTicks(0),
+      m_AutoRelativeButtonReleaseTicks(0),
       m_AutoRelativeCheckFirstDelta(false),
       m_LongPressTimer(0),
       m_StreamWidth(streamWidth), m_StreamHeight(streamHeight),
@@ -535,24 +536,41 @@ void SdlInputHandler::exitAutoRelativeMouseMode(bool restoreAnchor)
 {
     m_PreRelativeDeadline = 0;
     m_AutoRelativeCheckFirstDelta = false;
+    m_AutoRelativeButtonReleaseTicks = 0;
     if (!m_AutoRelativeActive) {
         return;
     }
 
     m_AutoRelativeActive = false;
-    SDL_SetRelativeMouseMode(SDL_FALSE);
 
-    if (restoreAnchor && m_HasAutoRelativeAnchor && m_Window != nullptr &&
-        (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) != 0) {
-        SDL_WarpMouseInWindow(m_Window, m_AutoRelativeAnchorX, m_AutoRelativeAnchorY);
+    const bool willRestoreAnchor = restoreAnchor && m_HasAutoRelativeAnchor &&
+        m_Window != nullptr &&
+        (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+
+    if (willRestoreAnchor) {
+        // Keep cursor hidden while exiting relative mode so the OS does not flash
+        // the pointer at the pre-relative coordinate before warping to the anchor.
+        SDL_ShowCursor(SDL_DISABLE);
     }
 
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+
+    if (willRestoreAnchor) {
+        SDL_WarpMouseInWindow(m_Window, m_AutoRelativeAnchorX, m_AutoRelativeAnchorY);
+        SDL_PumpEvents();
+        SDL_Event warpEvent;
+        while (SDL_PeepEvents(&warpEvent, 1, SDL_GETEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION) > 0) {
+        }
+    }
+
+    const int restoredX = m_AutoRelativeAnchorX;
+    const int restoredY = m_AutoRelativeAnchorY;
     m_HasAutoRelativeAnchor = false;
     m_AutoRelativeEnteredWithButton = false;
     updatePointerRegionLock();
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                "Auto-relative mouse mode disengaged (restoreAnchor=%d)",
-                restoreAnchor ? 1 : 0);
+                "Auto-relative mouse mode disengaged (restoreAnchor=%d, anchor=%d,%d)",
+                restoreAnchor ? 1 : 0, restoredX, restoredY);
 }
 
 void SdlInputHandler::updateAutoRelativeMouseMode()
@@ -602,6 +620,7 @@ void SdlInputHandler::updateAutoRelativeMouseMode()
                 flushed++;
             }
             m_AutoRelativeEngageTicks = SDL_GetTicks();
+            m_AutoRelativeButtonReleaseTicks = 0;
             m_AutoRelativeCheckFirstDelta = true;
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Auto-relative mouse mode engaged (buttonHeld=%d, anchor=%d,%d, flushed=%d)",
