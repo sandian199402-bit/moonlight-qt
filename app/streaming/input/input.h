@@ -120,9 +120,9 @@ struct DualSenseOutputReport{
 // 要等它稳定这么久才生效，显示立即生效 —— 真正的隐藏（游戏自己藏光标）会一直保持，
 // 只是晚这么点生效，看不出来；而成对的抖动会被整段吞掉。
 #define REMOTE_CURSOR_HIDE_DEBOUNCE_MS 150
-// Shorter hide debounce while a mouse button is held (e.g. MMORPG RMB camera orbit)
-// while still filtering single-frame (16ms) DXGI visibility flickers.
-#define REMOTE_CURSOR_HIDE_DEBOUNCE_BUTTON_MS 40
+// Pre-relative protection window (ms) after RMB press while waiting for host
+// cursor-hide packet over the network, preventing absolute-coord camera jumps.
+#define AUTO_RELATIVE_RMB_PRE_WINDOW_MS 60
 
 #ifdef HAVE_MACOS_NATIVE_TOUCHPAD
 // macOS reports trackpad contacts and promoted mouse clicks through separate
@@ -273,7 +273,6 @@ public:
 
     // 公开 performSpecialKeyCombo 以便从悬浮菜单调用
     void performSpecialKeyCombo(KeyCombo combo);
-    KeyCombo matchSpecialKeyCombo(const SDL_KeyboardEvent& event) const;
 
     // The Sunshine shortcut needs actual modifier key events, not only the
     // modifier bitmask. Only the overlay invokes this synthetic chord.
@@ -319,6 +318,8 @@ private:
     {
         return isAbsoluteMouseMode() && !m_AutoRelativeActive;
     }
+    static Uint32 getAutoRelativePreWindowMs();
+    bool isPreRelativeButtonWindowActive() const;
     void updateAutoRelativeMouseMode();
     void exitAutoRelativeMouseMode(bool restoreAnchor);
     void getWindowCoordinateSize(int* width, int* height) const;
@@ -510,6 +511,9 @@ private:
     bool m_HasLastButtonPressPos;
     int m_LastButtonPressX;
     int m_LastButtonPressY;
+    Uint32 m_PreRelativeDeadline;
+    Uint32 m_AutoRelativeEngageTicks;
+    bool m_AutoRelativeCheckFirstDelta;
 
     struct {
         KeyCombo keyCombo;
