@@ -9,7 +9,7 @@ on:
       ci_version:
         description: Version override
         required: false
-        default: '6.5.11.2'
+        default: '6.5.11.3'
         type: string
   push:
     branches:
@@ -18,7 +18,7 @@ on:
 jobs:
   build-win-x64:
     env:
-      CI_VERSION: ${{ github.event.inputs.ci_version || '6.5.11.2' }}
+      CI_VERSION: ${{ github.event.inputs.ci_version || '6.5.11.3' }}
       QT_VERSION: '6.12.0'
     runs-on: windows-2022
 
