@@ -116,10 +116,21 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
         m_LastButtonPressX = event->x;
         m_LastButtonPressY = event->y;
         m_HasLastButtonPressPos = true;
-    } else if (event->state == SDL_RELEASED &&
-               (SDL_GetMouseState(nullptr, nullptr) &
-                (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) == 0) {
-        m_HasLastButtonPressPos = false;
+        if (event->button == SDL_BUTTON_RIGHT) {
+            const Uint32 preMs = getAutoRelativePreWindowMs();
+            if (preMs > 0) {
+                const Uint32 deadline = SDL_GetTicks() + preMs;
+                m_PreRelativeDeadline = (deadline == 0) ? 1 : deadline;
+            }
+        }
+    } else if (event->state == SDL_RELEASED) {
+        if (event->button == SDL_BUTTON_RIGHT) {
+            m_PreRelativeDeadline = 0;
+        }
+        if ((SDL_GetMouseState(nullptr, nullptr) &
+             (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) == 0) {
+            m_HasLastButtonPressPos = false;
+        }
     }
 
     LiSendMouseButtonEvent(event->state == SDL_PRESSED ?
@@ -170,7 +181,12 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
     // We should not reference the original event anymore
     event = nullptr;
 
-    if (isEffectiveAbsoluteMouseMode()) {
+    if (isEffectiveAbsoluteMouseMode() && isPreRelativeButtonWindowActive()) {
+        if (xrel != 0 || yrel != 0) {
+            LiSendMouseMoveEvent(xrel, yrel);
+        }
+        m_MouseWasInVideoRegion = isMouseInVideoRegion(x, y, getVideoRegion());
+    } else if (isEffectiveAbsoluteMouseMode()) {
         const SDL_Rect region = getVideoRegion();
         const bool mouseInVideoRegion = isMouseInVideoRegion(x, y, region);
 
@@ -210,6 +226,16 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 
         m_MouseWasInVideoRegion = mouseInVideoRegion;
     } else {
+        if (m_AutoRelativeActive && m_AutoRelativeCheckFirstDelta) {
+            m_AutoRelativeCheckFirstDelta = false;
+            if (static_cast<Uint32>(SDL_GetTicks() - m_AutoRelativeEngageTicks) <= 30 &&
+                (qAbs(xrel) > 120 || qAbs(yrel) > 120)) {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Auto-relative dropped initial warp spike (xrel=%d, yrel=%d)",
+                            xrel, yrel);
+                return;
+            }
+        }
         if (m_AutoRelativeActive && !m_AutoRelativeEnteredWithButton && m_HasAutoRelativeAnchor) {
             const SDL_Rect region = getVideoRegion();
             m_AutoRelativeAnchorX = qBound(region.x, m_AutoRelativeAnchorX + xrel, region.x + region.w);
