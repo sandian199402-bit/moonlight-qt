@@ -130,6 +130,11 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
         if ((SDL_GetMouseState(nullptr, nullptr) &
              (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) == 0) {
             m_HasLastButtonPressPos = false;
+            if (m_AutoRelativeActive && m_AutoRelativeEnteredWithButton &&
+                m_AutoRelativeButtonReleaseTicks == 0) {
+                const Uint32 now = SDL_GetTicks();
+                m_AutoRelativeButtonReleaseTicks = (now == 0) ? 1 : now;
+            }
         }
     }
 
@@ -236,7 +241,11 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
                 return;
             }
         }
-        if (m_AutoRelativeActive && !m_AutoRelativeEnteredWithButton && m_HasAutoRelativeAnchor) {
+        const bool trackPostReleaseInertia = m_AutoRelativeEnteredWithButton &&
+            m_AutoRelativeButtonReleaseTicks != 0 &&
+            static_cast<Uint32>(SDL_GetTicks() - m_AutoRelativeButtonReleaseTicks) >= 12;
+        if (m_AutoRelativeActive && m_HasAutoRelativeAnchor &&
+            (!m_AutoRelativeEnteredWithButton || trackPostReleaseInertia)) {
             const SDL_Rect region = getVideoRegion();
             m_AutoRelativeAnchorX = qBound(region.x, m_AutoRelativeAnchorX + xrel, region.x + region.w);
             m_AutoRelativeAnchorY = qBound(region.y, m_AutoRelativeAnchorY + yrel, region.y + region.h);
