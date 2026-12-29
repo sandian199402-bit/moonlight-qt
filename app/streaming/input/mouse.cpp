@@ -110,28 +110,43 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
             button = BUTTON_RIGHT;
     }
 
-    if (isEffectiveAbsoluteMouseMode() && event->state == SDL_PRESSED &&
+    bool triggerRmbPressSync = false;
+    bool triggerRmbReleaseFallback = false;
+    if (event->state == SDL_PRESSED &&
         (event->button == SDL_BUTTON_LEFT || event->button == SDL_BUTTON_RIGHT ||
          event->button == SDL_BUTTON_MIDDLE)) {
-        m_LastButtonPressX = event->x;
-        m_LastButtonPressY = event->y;
-        m_HasLastButtonPressPos = true;
         if (event->button == SDL_BUTTON_RIGHT) {
-            const Uint32 preMs = getAutoRelativePreWindowMs();
-            if (preMs > 0) {
-                const Uint32 deadline = SDL_GetTicks() + preMs;
-                m_PreRelativeDeadline = (deadline == 0) ? 1 : deadline;
+            cancelPendingAutoRelativeRelease();
+            m_AutoRelativeButtonReleaseTicks = 0;
+        }
+        if (isEffectiveAbsoluteMouseMode()) {
+            m_LastButtonPressX = event->x;
+            m_LastButtonPressY = event->y;
+            m_HasLastButtonPressPos = true;
+            if (event->button == SDL_BUTTON_RIGHT) {
+                const Uint32 preMs = getAutoRelativePreWindowMs();
+                if (preMs > 0) {
+                    const Uint32 deadline = SDL_GetTicks() + preMs;
+                    m_PreRelativeDeadline = (deadline == 0) ? 1 : deadline;
+                }
+                triggerRmbPressSync = true;
             }
         }
     } else if (event->state == SDL_RELEASED) {
         if (event->button == SDL_BUTTON_RIGHT) {
             m_PreRelativeDeadline = 0;
+            if (!autoRelativeAllowUnheldEnabled() && m_AutoRelativeActive &&
+                m_AutoRelativeEnteredWithButton && m_AutoRelativeButtonReleaseTicks == 0) {
+                const Uint32 now = SDL_GetTicks();
+                m_AutoRelativeButtonReleaseTicks = (now == 0) ? 1 : now;
+                triggerRmbReleaseFallback = true;
+            }
         }
         if ((SDL_GetMouseState(nullptr, nullptr) &
              (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) == 0) {
             m_HasLastButtonPressPos = false;
-            if (m_AutoRelativeActive && m_AutoRelativeEnteredWithButton &&
-                m_AutoRelativeButtonReleaseTicks == 0) {
+            if (autoRelativeAllowUnheldEnabled() && m_AutoRelativeActive &&
+                m_AutoRelativeEnteredWithButton && m_AutoRelativeButtonReleaseTicks == 0) {
                 const Uint32 now = SDL_GetTicks();
                 m_AutoRelativeButtonReleaseTicks = (now == 0) ? 1 : now;
             }
@@ -142,6 +157,12 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
                                BUTTON_ACTION_PRESS :
                                BUTTON_ACTION_RELEASE,
                            button);
+
+    if (triggerRmbPressSync && isCaptureActive() && !m_RemoteCursorVisible) {
+        applyCapturedCursorState();
+    } else if (triggerRmbReleaseFallback) {
+        scheduleAutoRelativeReleaseFallback();
+    }
 }
 
 void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
@@ -185,6 +206,14 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 
     // We should not reference the original event anymore
     event = nullptr;
+
+    if (m_AutoRelativeActive && !autoRelativeAllowUnheldEnabled() &&
+        m_AutoRelativeButtonReleaseTicks != 0 &&
+        static_cast<Uint32>(SDL_GetTicks() - m_AutoRelativeButtonReleaseTicks) >=
+            AUTO_RELATIVE_RELEASE_FALLBACK_MS) {
+        applyCapturedCursorState();
+        return;
+    }
 
     if (isEffectiveAbsoluteMouseMode() && isPreRelativeButtonWindowActive()) {
         if (xrel != 0 || yrel != 0) {
