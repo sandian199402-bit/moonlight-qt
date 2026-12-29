@@ -534,7 +534,7 @@ bool SdlInputHandler::isPreRelativeButtonWindowActive() const
         return false;
     }
     if (!autoRelativeOnHiddenCursorEnabled() ||
-        !m_HasSeenVisibleRemoteCursor ||
+        (autoRelativeAllowUnheldEnabled() && !m_HasSeenVisibleRemoteCursor) ||
         m_MouseMode != StreamingPreferences::MM_ABSOLUTE_LOCAL ||
         getLocalCursorMode() != LI_CURSOR_MODE_LOCAL ||
         (LiGetHostFeatureFlags() & LI_FF_CURSOR_SHAPE) == 0) {
@@ -617,7 +617,7 @@ void SdlInputHandler::exitAutoRelativeMouseMode(bool restoreAnchor)
     m_AutoRelativeEnteredWithButton = false;
     updatePointerRegionLock();
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                "Auto-relative v4 mouse mode disengaged (restoreAnchor=%d, anchor=%d,%d)",
+                "Auto-relative v5 mouse mode disengaged (restoreAnchor=%d, anchor=%d,%d)",
                 restoreAnchor ? 1 : 0, restoredX, restoredY);
 }
 
@@ -643,13 +643,18 @@ void SdlInputHandler::updateAutoRelativeMouseMode()
         }
     }
 
+    // In default RMB-only mode, relative mode is strictly gated by RMB hold + 80ms
+    // post-release fallback, so it works even on software-cursor hosts while never
+    // locking the desktop or overlay menu button. Un-held mode still requires a
+    // confirmed visible=true update to avoid locking on Frame-1/software-cursor hosts.
+    const bool cursorTrustOk = !allowUnheld || m_HasSeenVisibleRemoteCursor;
     bool wantAutoRelative = autoRelativeOnHiddenCursorEnabled() &&
         m_MouseMode == StreamingPreferences::MM_ABSOLUTE_LOCAL &&
         getLocalCursorMode() == LI_CURSOR_MODE_LOCAL &&
         hostSupportsCursor &&
         isCaptureActive() &&
         windowFocused &&
-        m_HasSeenVisibleRemoteCursor &&
+        cursorTrustOk &&
         !m_RemoteCursorVisible &&
         buttonConditionOk;
 
@@ -689,8 +694,9 @@ void SdlInputHandler::updateAutoRelativeMouseMode()
             m_AutoRelativeButtonReleaseTicks = 0;
             m_AutoRelativeCheckFirstDelta = true;
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "Auto-relative v4 mouse mode engaged (buttonHeld=%d, rmbOnly=%d, anchor=%d,%d, flushed=%d)",
+                        "Auto-relative v5 mouse mode engaged (buttonHeld=%d, rmbOnly=%d, seenVis=%d, anchor=%d,%d, flushed=%d)",
                         buttonHeld ? 1 : 0, allowUnheld ? 0 : 1,
+                        m_HasSeenVisibleRemoteCursor ? 1 : 0,
                         m_AutoRelativeAnchorX, m_AutoRelativeAnchorY, flushed);
         } else {
             m_HasAutoRelativeAnchor = false;
@@ -745,6 +751,11 @@ void SdlInputHandler::updateRemoteCursorVisibility(bool visible)
     if (visible) {
         // 显示立即生效，同时把还没到期的隐藏作废
         cancelPendingRemoteCursorHide();
+        if (!m_RemoteCursorVisible || !m_HasSeenVisibleRemoteCursor) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Remote cursor visibility: %d -> 1",
+                        m_RemoteCursorVisible ? 1 : 0);
+        }
         m_HasSeenVisibleRemoteCursor = true;
         m_RemoteCursorVisible = true;
         return;
@@ -757,7 +768,6 @@ void SdlInputHandler::updateRemoteCursorVisibility(bool visible)
 
     const bool rmbHeld = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_RMASK) != 0;
     if (rmbHeld && autoRelativeOnHiddenCursorEnabled() &&
-        m_HasSeenVisibleRemoteCursor &&
         m_MouseMode == StreamingPreferences::MM_ABSOLUTE_LOCAL &&
         getLocalCursorMode() == LI_CURSOR_MODE_LOCAL) {
         // Immediate 0ms hide while RMB is held (e.g. 3D game RMB camera drag)
@@ -780,11 +790,17 @@ void SdlInputHandler::flushPendingRemoteCursorHide()
     bool shouldApply = false;
     if (m_AutoRelativeReleaseDue.exchange(false, std::memory_order_acq_rel)) {
         m_AutoRelativeReleaseTimer = 0;
+        // Clear release ticks so even 1-2ms Windows timer jitter exits deterministically.
+        m_AutoRelativeButtonReleaseTicks = 0;
         shouldApply = true;
     }
     if (m_RemoteCursorHideDue.exchange(false, std::memory_order_acq_rel) &&
         m_RemoteCursorHideTimer != 0) {
         m_RemoteCursorHideTimer = 0;
+        if (m_RemoteCursorVisible) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Remote cursor visibility: 1 -> 0 (debounced)");
+        }
         m_RemoteCursorVisible = false;
         shouldApply = true;
     }
