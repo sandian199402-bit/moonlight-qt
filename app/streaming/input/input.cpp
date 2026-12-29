@@ -37,9 +37,10 @@ bool nativeCursorSubstitutionEnabled()
     return enabled;
 }
 
-// Automatically engage relative mouse mode in MM_ABSOLUTE_LOCAL whenever the host
-// hides the cursor (e.g. 3D game RMB camera drag or action mode). Set
-// MOONLIGHT_AUTO_RELATIVE_ON_HIDE=0 to revert to strict absolute mode at runtime.
+// Automatically engage relative mouse mode in MM_ABSOLUTE_LOCAL when the host
+// hides the cursor during RMB camera drag. Set MOONLIGHT_AUTO_RELATIVE_ON_HIDE=0
+// to disable completely, or MOONLIGHT_AUTO_RELATIVE_ALLOW_UNHELD=1 to also allow
+// un-held action-mode cursor hides.
 bool autoRelativeOnHiddenCursorEnabled()
 {
     static const bool enabled =
@@ -120,12 +121,16 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_RemoteCursorVisible(true), m_RemoteCursor(nullptr),
       m_LastCursorClass(NativeCursorShape::Unknown), m_HasLastCursorShape(false),
       m_RemoteCursorScale(1.0), m_RemoteCursorHideTimer(0),
+      m_RemoteCursorHideDue(false),
+      m_HasSeenVisibleRemoteCursor(false),
       m_AutoRelativeActive(false), m_AutoRelativeEnteredWithButton(false),
       m_HasAutoRelativeAnchor(false), m_AutoRelativeAnchorX(0), m_AutoRelativeAnchorY(0),
       m_HasLastButtonPressPos(false), m_LastButtonPressX(0), m_LastButtonPressY(0),
       m_PreRelativeDeadline(0), m_AutoRelativeEngageTicks(0),
       m_AutoRelativeButtonReleaseTicks(0),
       m_AutoRelativeCheckFirstDelta(false),
+      m_AutoRelativeReleaseTimer(0),
+      m_AutoRelativeReleaseDue(false),
       m_LongPressTimer(0),
       m_StreamWidth(streamWidth), m_StreamHeight(streamHeight),
       m_AbsoluteTouchMode(prefs.absoluteTouchMode), m_DisabledTouchFeedback(false),
@@ -359,6 +364,7 @@ SdlInputHandler::~SdlInputHandler()
     m_WindowsTouchpadInput.reset();
 #endif
     exitAutoRelativeMouseMode(false);
+    cancelPendingAutoRelativeRelease();
     cancelNativeTouchpadContacts();
     resetRemoteCursor();
     stopAllRumble();
@@ -498,6 +504,13 @@ int SdlInputHandler::getCapturedCursorVisibilityState() const
                : SDL_DISABLE;
 }
 
+bool SdlInputHandler::autoRelativeAllowUnheldEnabled()
+{
+    static const bool enabled =
+        qEnvironmentVariable("MOONLIGHT_AUTO_RELATIVE_ALLOW_UNHELD") == QStringLiteral("1");
+    return enabled;
+}
+
 Uint32 SdlInputHandler::getAutoRelativePreWindowMs()
 {
     static const Uint32 ms = []() -> Uint32 {
@@ -521,6 +534,7 @@ bool SdlInputHandler::isPreRelativeButtonWindowActive() const
         return false;
     }
     if (!autoRelativeOnHiddenCursorEnabled() ||
+        !m_HasSeenVisibleRemoteCursor ||
         m_MouseMode != StreamingPreferences::MM_ABSOLUTE_LOCAL ||
         getLocalCursorMode() != LI_CURSOR_MODE_LOCAL ||
         (LiGetHostFeatureFlags() & LI_FF_CURSOR_SHAPE) == 0) {
@@ -532,8 +546,42 @@ bool SdlInputHandler::isPreRelativeButtonWindowActive() const
     return static_cast<Sint32>(m_PreRelativeDeadline - SDL_GetTicks()) > 0;
 }
 
+Uint32 SdlInputHandler::autoRelativeReleaseTimerCallback(Uint32 interval, void* param)
+{
+    auto* self = static_cast<SdlInputHandler*>(param);
+    if (self != nullptr) {
+        self->m_AutoRelativeReleaseDue.store(true, std::memory_order_release);
+    }
+    if (!Session::queueCursorVisibilityFlush()) {
+        return interval;
+    }
+    return 0;
+}
+
+void SdlInputHandler::scheduleAutoRelativeReleaseFallback()
+{
+    cancelPendingAutoRelativeRelease();
+    m_AutoRelativeReleaseTimer = SDL_AddTimer(AUTO_RELATIVE_RELEASE_FALLBACK_MS,
+                                              autoRelativeReleaseTimerCallback,
+                                              this);
+    if (m_AutoRelativeReleaseTimer == 0) {
+        // Timer failed to start; never risk trapping the cursor in relative mode.
+        exitAutoRelativeMouseMode(true);
+    }
+}
+
+void SdlInputHandler::cancelPendingAutoRelativeRelease()
+{
+    m_AutoRelativeReleaseDue.store(false, std::memory_order_release);
+    if (m_AutoRelativeReleaseTimer != 0) {
+        SDL_RemoveTimer(m_AutoRelativeReleaseTimer);
+        m_AutoRelativeReleaseTimer = 0;
+    }
+}
+
 void SdlInputHandler::exitAutoRelativeMouseMode(bool restoreAnchor)
 {
+    cancelPendingAutoRelativeRelease();
     m_PreRelativeDeadline = 0;
     m_AutoRelativeCheckFirstDelta = false;
     m_AutoRelativeButtonReleaseTicks = 0;
@@ -569,7 +617,7 @@ void SdlInputHandler::exitAutoRelativeMouseMode(bool restoreAnchor)
     m_AutoRelativeEnteredWithButton = false;
     updatePointerRegionLock();
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                "Auto-relative mouse mode disengaged (restoreAnchor=%d, anchor=%d,%d)",
+                "Auto-relative v4 mouse mode disengaged (restoreAnchor=%d, anchor=%d,%d)",
                 restoreAnchor ? 1 : 0, restoredX, restoredY);
 }
 
@@ -578,16 +626,33 @@ void SdlInputHandler::updateAutoRelativeMouseMode()
     const bool hostSupportsCursor = (LiGetHostFeatureFlags() & LI_FF_CURSOR_SHAPE) != 0;
     const bool windowFocused = m_Window != nullptr &&
         (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+
+    int curX = 0, curY = 0;
+    const Uint32 buttons = SDL_GetMouseState(&curX, &curY);
+    const bool rmbHeld = (buttons & SDL_BUTTON_RMASK) != 0;
+    const bool allowUnheld = autoRelativeAllowUnheldEnabled();
+
+    bool buttonConditionOk = allowUnheld || rmbHeld;
+    if (!buttonConditionOk && m_AutoRelativeActive && m_AutoRelativeEnteredWithButton &&
+        m_AutoRelativeButtonReleaseTicks != 0) {
+        // Brief post-release grace window so host processes BUTTON_ACTION_RELEASE
+        // before returning to absolute coordinates; hard-exits after fallback timeout.
+        if (static_cast<Uint32>(SDL_GetTicks() - m_AutoRelativeButtonReleaseTicks) <
+            AUTO_RELATIVE_RELEASE_FALLBACK_MS) {
+            buttonConditionOk = true;
+        }
+    }
+
     bool wantAutoRelative = autoRelativeOnHiddenCursorEnabled() &&
         m_MouseMode == StreamingPreferences::MM_ABSOLUTE_LOCAL &&
         getLocalCursorMode() == LI_CURSOR_MODE_LOCAL &&
         hostSupportsCursor &&
         isCaptureActive() &&
         windowFocused &&
-        !m_RemoteCursorVisible;
+        m_HasSeenVisibleRemoteCursor &&
+        !m_RemoteCursorVisible &&
+        buttonConditionOk;
 
-    int curX = 0, curY = 0;
-    const Uint32 buttons = SDL_GetMouseState(&curX, &curY);
     if (wantAutoRelative && !m_AutoRelativeActive) {
         if (!m_MouseWasInVideoRegion && !isMouseInVideoRegion(curX, curY, getVideoRegion())) {
             wantAutoRelative = false;
@@ -599,7 +664,8 @@ void SdlInputHandler::updateAutoRelativeMouseMode()
     }
 
     if (wantAutoRelative) {
-        const bool buttonHeld = (buttons & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) != 0;
+        const bool buttonHeld = rmbHeld ||
+            ((buttons & (SDL_BUTTON_LMASK | SDL_BUTTON_MMASK)) != 0);
         m_AutoRelativeEnteredWithButton = buttonHeld;
         if (buttonHeld && m_HasLastButtonPressPos) {
             m_AutoRelativeAnchorX = m_LastButtonPressX;
@@ -623,8 +689,9 @@ void SdlInputHandler::updateAutoRelativeMouseMode()
             m_AutoRelativeButtonReleaseTicks = 0;
             m_AutoRelativeCheckFirstDelta = true;
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "Auto-relative mouse mode engaged (buttonHeld=%d, anchor=%d,%d, flushed=%d)",
-                        buttonHeld ? 1 : 0, m_AutoRelativeAnchorX, m_AutoRelativeAnchorY, flushed);
+                        "Auto-relative v4 mouse mode engaged (buttonHeld=%d, rmbOnly=%d, anchor=%d,%d, flushed=%d)",
+                        buttonHeld ? 1 : 0, allowUnheld ? 0 : 1,
+                        m_AutoRelativeAnchorX, m_AutoRelativeAnchorY, flushed);
         } else {
             m_HasAutoRelativeAnchor = false;
             m_AutoRelativeEnteredWithButton = false;
@@ -647,8 +714,12 @@ void SdlInputHandler::applyCapturedCursorState()
     SDL_ShowCursor(getCapturedCursorVisibilityState());
 }
 
-Uint32 SdlInputHandler::remoteCursorHideTimerCallback(Uint32 interval, void*)
+Uint32 SdlInputHandler::remoteCursorHideTimerCallback(Uint32 interval, void* param)
 {
+    auto* self = static_cast<SdlInputHandler*>(param);
+    if (self != nullptr) {
+        self->m_RemoteCursorHideDue.store(true, std::memory_order_release);
+    }
     // 定时器跑在 SDL 的定时器线程上，macOS 要求光标接口只在主线程调，绕回主循环去做
     if (!Session::queueCursorVisibilityFlush()) {
         // 事件队列满了。这里必须重试而不是就此收工：定时器一停，
@@ -662,6 +733,7 @@ Uint32 SdlInputHandler::remoteCursorHideTimerCallback(Uint32 interval, void*)
 
 void SdlInputHandler::cancelPendingRemoteCursorHide()
 {
+    m_RemoteCursorHideDue.store(false, std::memory_order_release);
     if (m_RemoteCursorHideTimer != 0) {
         SDL_RemoveTimer(m_RemoteCursorHideTimer);
         m_RemoteCursorHideTimer = 0;
@@ -673,6 +745,7 @@ void SdlInputHandler::updateRemoteCursorVisibility(bool visible)
     if (visible) {
         // 显示立即生效，同时把还没到期的隐藏作废
         cancelPendingRemoteCursorHide();
+        m_HasSeenVisibleRemoteCursor = true;
         m_RemoteCursorVisible = true;
         return;
     }
@@ -682,12 +755,12 @@ void SdlInputHandler::updateRemoteCursorVisibility(bool visible)
         return;
     }
 
-    const bool buttonHeld = (SDL_GetMouseState(nullptr, nullptr) &
-                             (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) != 0;
-    if (buttonHeld && autoRelativeOnHiddenCursorEnabled() &&
+    const bool rmbHeld = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_RMASK) != 0;
+    if (rmbHeld && autoRelativeOnHiddenCursorEnabled() &&
+        m_HasSeenVisibleRemoteCursor &&
         m_MouseMode == StreamingPreferences::MM_ABSOLUTE_LOCAL &&
         getLocalCursorMode() == LI_CURSOR_MODE_LOCAL) {
-        // Immediate 0ms hide while a mouse button is held (e.g. 3D game RMB camera drag)
+        // Immediate 0ms hide while RMB is held (e.g. 3D game RMB camera drag)
         // so we switch to relative mode on the exact packet without sending absolute
         // coordinates against the game's recentering anchor.
         m_RemoteCursorVisible = false;
@@ -704,15 +777,19 @@ void SdlInputHandler::updateRemoteCursorVisibility(bool visible)
 
 void SdlInputHandler::flushPendingRemoteCursorHide()
 {
-    if (m_RemoteCursorHideTimer == 0) {
-        // 事件还在队列里排着的时候主机又说要显示，这次隐藏已经作废了
-        return;
+    bool shouldApply = false;
+    if (m_AutoRelativeReleaseDue.exchange(false, std::memory_order_acq_rel)) {
+        m_AutoRelativeReleaseTimer = 0;
+        shouldApply = true;
+    }
+    if (m_RemoteCursorHideDue.exchange(false, std::memory_order_acq_rel) &&
+        m_RemoteCursorHideTimer != 0) {
+        m_RemoteCursorHideTimer = 0;
+        m_RemoteCursorVisible = false;
+        shouldApply = true;
     }
 
-    m_RemoteCursorHideTimer = 0;
-    m_RemoteCursorVisible = false;
-
-    if (isCaptureActive()) {
+    if (shouldApply && isCaptureActive()) {
         applyCapturedCursorState();
     }
 }
@@ -825,12 +902,15 @@ int SdlInputHandler::synchronizeLocalCursorMode()
 
     if (cursorMode == LI_CURSOR_MODE_VIDEO) {
         exitAutoRelativeMouseMode(false);
+        m_HasSeenVisibleRemoteCursor = false;
         resetRemoteCursor();
     }
     else {
         // The host will immediately send the authoritative state. Keep the
-        // default cursor visible until that update arrives.
+        // default cursor visible until that update arrives, and wait until
+        // a real visible=true update confirms hardware cursor reporting.
         cancelPendingRemoteCursorHide();
+        m_HasSeenVisibleRemoteCursor = false;
         m_RemoteCursorVisible = true;
     }
     return result;
