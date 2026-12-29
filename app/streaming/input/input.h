@@ -123,6 +123,9 @@ struct DualSenseOutputReport{
 // Pre-relative protection window (ms) after RMB press while waiting for host
 // cursor-hide packet over the network, preventing absolute-coord camera jumps.
 #define AUTO_RELATIVE_RMB_PRE_WINDOW_MS 60
+// Hard fallback timeout (ms) after RMB release to exit auto-relative even if
+// the host never sends cursor-visible=true (e.g. DWM software cursor fallback).
+#define AUTO_RELATIVE_RELEASE_FALLBACK_MS 120
 
 #ifdef HAVE_MACOS_NATIVE_TOUCHPAD
 // macOS reports trackpad contacts and promoted mouse clicks through separate
@@ -319,10 +322,14 @@ private:
     {
         return isAbsoluteMouseMode() && !m_AutoRelativeActive;
     }
+    static bool autoRelativeAllowUnheldEnabled();
     static Uint32 getAutoRelativePreWindowMs();
     bool isPreRelativeButtonWindowActive() const;
     void updateAutoRelativeMouseMode();
     void exitAutoRelativeMouseMode(bool restoreAnchor);
+    static Uint32 autoRelativeReleaseTimerCallback(Uint32 interval, void* param);
+    void scheduleAutoRelativeReleaseFallback();
+    void cancelPendingAutoRelativeRelease();
     void getWindowCoordinateSize(int* width, int* height) const;
     SDL_Rect getVideoRegion() const;
     SDL_Rect getVideoRegion(int windowWidth, int windowHeight) const;
@@ -503,7 +510,12 @@ private:
     qreal m_RemoteCursorScale;
     // 隐藏的去抖定时器。见 updateRemoteCursorVisibility()。
     SDL_TimerID m_RemoteCursorHideTimer;
+    std::atomic<bool> m_RemoteCursorHideDue;
     // Auto-switch to SDL relative mode while host hides the cursor in MM_ABSOLUTE_LOCAL.
+    // v4: requires host cursor visibility to have been observed at least once, defaults
+    // to RMB-drag-only (keeping desktop/overlay menu button always clickable), and arms
+    // a post-release fallback timer so software-cursor hosts can never trap the cursor.
+    bool m_HasSeenVisibleRemoteCursor;
     bool m_AutoRelativeActive;
     bool m_AutoRelativeEnteredWithButton;
     bool m_HasAutoRelativeAnchor;
@@ -516,6 +528,8 @@ private:
     Uint32 m_AutoRelativeEngageTicks;
     Uint32 m_AutoRelativeButtonReleaseTicks;
     bool m_AutoRelativeCheckFirstDelta;
+    SDL_TimerID m_AutoRelativeReleaseTimer;
+    std::atomic<bool> m_AutoRelativeReleaseDue;
 
     struct {
         KeyCombo keyCombo;
