@@ -125,7 +125,7 @@ struct DualSenseOutputReport{
 #define AUTO_RELATIVE_RMB_PRE_WINDOW_MS 60
 // Hard fallback timeout (ms) after RMB release to exit auto-relative even if
 // the host never sends cursor-visible=true (e.g. DWM software cursor fallback).
-#define AUTO_RELATIVE_RELEASE_FALLBACK_MS 120
+#define AUTO_RELATIVE_RELEASE_FALLBACK_MS 80
 
 #ifdef HAVE_MACOS_NATIVE_TOUCHPAD
 // macOS reports trackpad contacts and promoted mouse clicks through separate
